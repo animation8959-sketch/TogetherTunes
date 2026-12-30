@@ -32,3 +32,8 @@ services:
     dockerContext: .
     dockerfilePath: infrastructure/docker/frontend.Dockerfile
     plan: free
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: BACKEND_URL
+        value: https://togethertunes-backend.onrender.com

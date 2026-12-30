@@ -8,7 +8,9 @@ COPY frontend ./
 RUN npm run build
 
 FROM nginx:1.27-alpine
-COPY infrastructure/docker/nginx.conf /etc/nginx/conf.d/default.conf
+ENV PORT=80
+ENV BACKEND_URL=http://backend:4000
+COPY infrastructure/docker/nginx.conf /etc/nginx/templates/default.conf.template
 COPY --from=build /app/frontend/dist /usr/share/nginx/html
 EXPOSE 80
 CMD ["nginx", "-g", "daemon off;"]
