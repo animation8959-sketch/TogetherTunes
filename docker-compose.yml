@@ -1,0 +1,151 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: togethertunes
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-togethertunes}
+      POSTGRES_DB: togethertunes
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./backend/src/db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U togethertunes"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    volumes:
+      - ./infrastructure/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  audio-service:
+    build:
+      context: ./audio-service
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-dev-internal-token}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
+      DATA_DIR: /data
+    volumes:
+      - media_data:/data
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  subtitle-service:
+    build:
+      context: ./subtitle-service
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-dev-internal-token}
+      WHISPER_MODEL: ${WHISPER_MODEL:-small}
+      WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
+      WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
+      ENABLE_WHISPERX: ${ENABLE_WHISPERX:-false}
+      MODEL_CACHE_DIR: /models
+      DATA_DIR: /data
+    volumes:
+      - media_data:/data
+      - whisper_models:/models
+    ports:
+      - "8002:8002"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+
+  subtitle-service-gpu:
+    profiles: ["gpu"]
+    build:
+      context: ./subtitle-service
+      dockerfile: Dockerfile.gpu
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    environment:
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-dev-internal-token}
+      WHISPER_MODEL: ${WHISPER_MODEL:-medium}
+      WHISPER_DEVICE: cuda
+      WHISPER_COMPUTE_TYPE: float16
+      ENABLE_WHISPERX: ${ENABLE_WHISPERX:-true}
+      MODEL_CACHE_DIR: /models
+      DATA_DIR: /data
+    volumes:
+      - media_data:/data
+      - whisper_models:/models
+    ports:
+      - "8002:8002"
+
+  backend:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/backend.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      audio-service:
+        condition: service_started
+    environment:
+      PORT: 4000
+      NODE_ENV: production
+      JWT_SECRET: ${JWT_SECRET:-change-me-in-production-64-chars}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
+      DATABASE_URL: postgresql://togethertunes:${POSTGRES_PASSWORD:-togethertunes}@postgres:5432/togethertunes
+      REDIS_URL: redis://redis:6379
+      UPLOAD_DIR: /data/uploads
+      AUDIO_SERVICE_URL: http://audio-service:8001
+      SUBTITLE_SERVICE_URL: http://subtitle-service:8002
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-dev-internal-token}
+      YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
+      AUDIUS_API_HOST: ${AUDIUS_API_HOST:-https://discoveryprovider.audius.co}
+    volumes:
+      - media_data:/data
+    ports:
+      - "4000:4000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  frontend:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/frontend.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "5173:80"
+
+volumes:
+  pg_data:
+  redis_data:
+  media_data:
+  whisper_models:

@@ -1,0 +1,9 @@
+.env
+node_modules/
+dist/
+data/
+models/
+__pycache__/
+*.apk
+*.log
+.DS_Store

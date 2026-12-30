@@ -1,0 +1,176 @@
+import fs from 'fs';
+import { config } from '../config.js';
+import { store } from '../db/store.js';
+import { JobName, registerLocalJobRunner } from './queue.js';
+
+function internalHeaders(): Record<string, string> {
+  const h: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (config.internalServiceToken) h['X-Internal-Token'] = config.internalServiceToken;
+  return h;
+}
+
+/**
+ * Coordinates background FFmpeg audio processing and Faster-Whisper caption generation.
+ * Playback of uploaded audio never waits for subtitle or waveform jobs to finish.
+ */
+export async function runMediaJob(name: JobName, data: Record<string, any>): Promise<void> {
+  const { jobId, trackId, filePath, language } = data;
+  const t0 = Date.now();
+  store.updateJob(jobId, { status: 'active', progress: 10, message: `Starting ${name}` });
+
+  try {
+    if (name === 'process_audio') {
+      store.updateJob(jobId, { progress: 25, message: 'Processing audio with FFmpeg service' });
+      const res = await fetch(`${config.audioServiceUrl}/process`, {
+        method: 'POST',
+        headers: internalHeaders(),
+        body: JSON.stringify({
+          trackId,
+          filePath,
+          outputFormat: 'mp3',
+          bitrate: '192k',
+          normalize: true,
+          generateWaveform: true,
+          waveformBins: 240,
+          extractArtwork: true,
+        }),
+        signal: AbortSignal.timeout(180_000),
+      });
+      if (!res.ok) {
+        const err = await res.text();
+        throw new Error(`Audio service returned ${res.status}: ${err.slice(0, 200)}`);
+      }
+      const payload = (await res.json()) as any;
+      const track = store.findTrackById(trackId);
+      if (track) {
+        const processedPath = payload.processedPath && fs.existsSync(payload.processedPath)
+          ? payload.processedPath
+          : track.storagePath;
+        store.upsertTrack({
+          ...track,
+          storagePath: processedPath,
+          durationMs: payload.metadata?.durationMs || track.durationMs,
+          title: payload.metadata?.title || track.title,
+          artist: payload.metadata?.artist || track.artist,
+          album: payload.metadata?.album || track.album,
+          genre: payload.metadata?.genre || track.genre,
+          loudnessLufs: payload.metadata?.loudnessLufs ?? track.loudnessLufs,
+          hasWaveform: Boolean(payload.waveform?.peaks?.length),
+          waveform: payload.waveform || track.waveform,
+        });
+      }
+      store.updateJob(jobId, {
+        status: 'completed',
+        progress: 100,
+        durationMs: Date.now() - t0,
+        message: 'Audio normalized and waveform generated',
+        result: {
+          hasWaveform: Boolean(payload.waveform),
+          durationMs: payload.metadata?.durationMs,
+          loudnessLufs: payload.metadata?.loudnessLufs,
+        },
+      });
+      return;
+    }
+
+    if (name === 'generate_subtitles') {
+      store.updateJob(jobId, { progress: 20, message: 'Sending track to Faster-Whisper service' });
+      const res = await fetch(`${config.subtitleServiceUrl}/transcribe`, {
+        method: 'POST',
+        headers: internalHeaders(),
+        body: JSON.stringify({ trackId, filePath, language: language || null, wordTimestamps: true }),
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!res.ok) {
+        const err = await res.text();
+        throw new Error(`Subtitle service returned ${res.status}: ${err.slice(0, 200)}`);
+      }
+      const payload = (await res.json()) as any;
+      if (payload.cached && payload.subtitles) {
+        store.saveSubtitles(payload.subtitles);
+        store.updateJob(jobId, {
+          status: 'completed',
+          progress: 100,
+          durationMs: Date.now() - t0,
+          message: 'Loaded cached auto-captions',
+          result: { cached: true, segmentCount: payload.subtitles.segments?.length || 0 },
+        });
+        return;
+      }
+
+      const remoteJobId = payload.job?.id;
+      if (!remoteJobId) throw new Error('Subtitle service did not return a job id');
+
+      // Poll microservice progress cleanly until complete or timeout (5 min)
+      const deadline = Date.now() + 5 * 60_000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 1500));
+        const poll = await fetch(`${config.subtitleServiceUrl}/jobs/${encodeURIComponent(remoteJobId)}`, {
+          headers: internalHeaders(),
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!poll.ok) continue;
+        const jobState = (await poll.json()) as any;
+        store.updateJob(jobId, {
+          progress: Math.max(20, Math.min(99, jobState.progress || 50)),
+          message: jobState.message || 'Transcribing...',
+        });
+        if (jobState.status === 'completed' && jobState.result) {
+          store.saveSubtitles({
+            trackId,
+            language: jobState.result.language || 'en',
+            source: 'whisper_auto_caption',
+            isAutoGenerated: true,
+            disclaimer: jobState.result.disclaimer,
+            synced: Boolean(jobState.result.synced),
+            segments: jobState.result.segments || [],
+            plainText: jobState.result.plainText || '',
+            updatedAt: new Date().toISOString(),
+          });
+          store.updateJob(jobId, {
+            status: 'completed',
+            progress: 100,
+            durationMs: Date.now() - t0,
+            message: 'Auto-captions ready',
+            result: { segmentCount: jobState.result.segments?.length || 0 },
+          });
+          return;
+        }
+        if (jobState.status === 'failed') {
+          throw new Error(jobState.error || 'Subtitle generation failed');
+        }
+      }
+      throw new Error('Subtitle transcription timed out');
+    }
+
+    if (name === 'generate_waveform') {
+      const res = await fetch(`${config.audioServiceUrl}/waveform`, {
+        method: 'POST',
+        headers: internalHeaders(),
+        body: JSON.stringify({ trackId, filePath, bins: 240 }),
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!res.ok) throw new Error(`Waveform service returned ${res.status}`);
+      const wf = (await res.json()) as any;
+      const track = store.findTrackById(trackId);
+      if (track) store.upsertTrack({ ...track, hasWaveform: true, waveform: wf });
+      store.updateJob(jobId, {
+        status: 'completed',
+        progress: 100,
+        durationMs: Date.now() - t0,
+        message: 'Waveform generated',
+      });
+    }
+  } catch (err: any) {
+    store.updateJob(jobId, {
+      status: 'failed',
+      durationMs: Date.now() - t0,
+      error: err?.message || 'Processing failed',
+      message: `Playback unaffected — ${err?.message || 'background job failed'}`,
+    });
+  }
+}
+
+export function initMediaWorker(): void {
+  registerLocalJobRunner(runMediaJob);
+}

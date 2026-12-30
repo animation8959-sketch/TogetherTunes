@@ -1,0 +1,14 @@
+{
+  "appId": "com.togethertunes.app",
+  "appName": "TogetherTunes",
+  "webDir": "frontend/dist",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": false,
+    "allowNavigation": []
+  },
+  "android": {
+    "backgroundColor": "#115155",
+    "allowMixedContent": false
+  }
+}
