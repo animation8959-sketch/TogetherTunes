@@ -6,11 +6,20 @@ const TOKEN_KEY = 'tt_auth_token';
 const ROOM_KEY = 'tt_active_room_id';
 const SERVER_KEY = 'tt_server_url';
 
+// Default permanent 24/7 Render backend URL (still overridable via VITE_API_BASE_URL or Server Settings!)
+export const DEFAULT_BACKEND_URL = 'https://togethertunes-backend.onrender.com';
+
 export function getServerUrl(): string {
   const saved = localStorage.getItem(SERVER_KEY);
   if (saved && saved.trim()) return saved.trim().replace(/\/+$/, '');
   const envUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '';
   if (envUrl.trim()) return envUrl.trim().replace(/\/+$/, '');
+  // Inside native Android/iOS APK, automatically connect to the permanent Render backend
+  const proto = window.location.protocol;
+  const host = window.location.hostname;
+  if (proto === 'capacitor:' || proto === 'ionic:' || (host === 'localhost' && window.location.port === '')) {
+    return DEFAULT_BACKEND_URL;
+  }
   return '';
 }
 
